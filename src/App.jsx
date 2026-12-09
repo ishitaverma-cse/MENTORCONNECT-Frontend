@@ -1,27 +1,68 @@
-import { useEffect, useState } from 'react'
-import { supabase } from './lib/supabase'
+import {
+  BrowserRouter,
+  Routes,
+  Route,
+  Navigate,
+} from 'react-router-dom'
 
-function App() {
-  const [status, setStatus] = useState('Checking connection...')
+import { useAuth } from './context/AuthContext'
+import ProtectedRoute from './components/ProtectedRoute'
+import Login from './pages/Login'
+import Register from './pages/Register'
 
-  useEffect(() => {
-    async function checkConnection() {
-      const { error } = await supabase.auth.getSession()
+function HomeRedirect() {
+  const { user, profile, loading } = useAuth()
 
-      if (error) {
-        setStatus(`Connection failed: ${error.message}`)
-      } else {
-        setStatus('Supabase connected successfully!')
-      }
-    }
+  if (loading) return <p>Loading...</p>
 
-    checkConnection()
-  }, [])
+  if (!user) return <Navigate to="/login" replace />
+
+  if (!profile) return <p>Loading profile...</p>
 
   return (
-    <div className="min-h-screen flex items-center justify-center">
-      <h1 className="text-xl font-semibold">{status}</h1>
-    </div>
+    <Navigate
+      to={profile.role === 'mentor' ? '/mentor' : '/student'}
+      replace
+    />
+  )
+}
+
+function Unauthorized() {
+  return <h1>You are not authorized to access this page.</h1>
+}
+
+function StudentDashboard() {
+  return <h1>Student Dashboard — Coming Soon</h1>
+}
+
+function MentorDashboard() {
+  return <h1>Mentor Dashboard — Coming Soon</h1>
+}
+
+function App() {
+  return (
+    <BrowserRouter>
+      <Routes>
+        {/* Public routes */}
+        <Route path="/" element={<HomeRedirect />} />
+        <Route path="/login" element={<Login />} />
+        <Route path="/register" element={<Register />} />
+        <Route path="/unauthorized" element={<Unauthorized />} />
+
+        {/* Student routes */}
+        <Route element={<ProtectedRoute allowedRoles={['student']} />}>
+          <Route path="/student" element={<StudentDashboard />} />
+        </Route>
+
+        {/* Mentor routes */}
+        <Route element={<ProtectedRoute allowedRoles={['mentor']} />}>
+          <Route path="/mentor" element={<MentorDashboard />} />
+        </Route>
+
+        {/* Unknown routes */}
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Routes>
+    </BrowserRouter>
   )
 }
 
