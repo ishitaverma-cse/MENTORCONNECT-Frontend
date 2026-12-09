@@ -9,6 +9,8 @@ import { useAuth } from './context/AuthContext'
 import ProtectedRoute from './components/ProtectedRoute'
 import Login from './pages/Login'
 import Register from './pages/Register'
+import MentorDashboard from './pages/MentorDashboard'
+import StudentDashboard from './pages/StudentDashboard'
 
 function HomeRedirect() {
   const { user, profile, loading } = useAuth()
@@ -29,14 +31,6 @@ function HomeRedirect() {
 
 function Unauthorized() {
   return <h1>You are not authorized to access this page.</h1>
-}
-
-function StudentDashboard() {
-  return <h1>Student Dashboard — Coming Soon</h1>
-}
-
-function MentorDashboard() {
-  return <h1>Mentor Dashboard — Coming Soon</h1>
 }
 
 function App() {

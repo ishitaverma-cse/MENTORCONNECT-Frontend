@@ -2,10 +2,13 @@ import { useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { Eye, EyeOff, AlertCircle, Users, GraduationCap } from 'lucide-react'
 import { login } from '../services/authService'
+import { useAuth } from '../context/AuthContext'
 
 function Login() {
     const navigate = useNavigate()
     const location = useLocation()
+
+    const { profile } = useAuth()
 
     const [formData, setFormData] = useState({
         email: location.state?.email || '',
@@ -51,8 +54,7 @@ function Login() {
                 password: formData.password,
             })
 
-            const redirectTo = location.state?.from?.pathname || '/'
-            navigate(redirectTo, { replace: true })
+            navigate('/', { replace: true })
         } catch (err) {
             setError(err.message || 'Login failed. Please try again.')
         } finally {
