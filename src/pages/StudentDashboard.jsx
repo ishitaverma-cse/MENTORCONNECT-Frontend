@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import {
     GraduationCap,
     LogOut,
@@ -9,6 +10,7 @@ import {
     RefreshCw,
     AlertCircle,
     CheckCircle2,
+    Code2,
 } from 'lucide-react'
 
 import { useAuth } from '../context/AuthContext'
@@ -19,6 +21,7 @@ import {
 
 function StudentDashboard() {
     const { profile, logout } = useAuth()
+    const navigate = useNavigate()
 
     const [sessions, setSessions] = useState([])
     const [sessionCode, setSessionCode] = useState('')
@@ -332,6 +335,18 @@ function StudentDashboard() {
                                             </div>
                                         )}
                                     </div>
+
+                                    {session.status === 'active' && (
+                                        <div className="mt-5 border-t border-[#E8ECE8] pt-4">
+                                            <button
+                                                onClick={() => navigate(`/workspace/${session.id}`)}
+                                                className="flex items-center gap-2 rounded-lg bg-[#E5A36B] px-4 py-2.5 text-xs font-semibold text-[#173B46] transition hover:bg-[#D8955E]"
+                                            >
+                                                <Code2 size={15} />
+                                                Open Workspace
+                                            </button>
+                                        </div>
+                                    )}
                                 </div>
                             ))}
                         </div>

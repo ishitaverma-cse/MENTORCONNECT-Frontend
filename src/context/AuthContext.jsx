@@ -16,6 +16,7 @@ export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null)
   const [profile, setProfile] = useState(null)
   const [loading, setLoading] = useState(true)
+  const [socket, setSocket] = useState(null)
 
   const socketRef = useRef(null)
   const connectingRef = useRef(false)
@@ -30,6 +31,8 @@ export const AuthProvider = ({ children }) => {
         socketRef.current.disconnect()
         socketRef.current = null
       }
+
+      setSocket(null)
     }
 
     const connectSocket = async (userId) => {
@@ -56,6 +59,7 @@ export const AuthProvider = ({ children }) => {
         }
 
         socketRef.current = socket
+        setSocket(socket)
 
         socket.on('connect', () => {
           console.log('Socket connected:', socket.id)
@@ -167,6 +171,7 @@ export const AuthProvider = ({ children }) => {
     profile,
     role: profile?.role ?? null,
     loading,
+    socket,
     logout: handleLogout,
   }
 

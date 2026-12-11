@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import {
     Users,
     LogOut,
@@ -12,6 +13,7 @@ import {
     Square,
     AlertCircle,
     GraduationCap,
+    Code2,
 } from 'lucide-react'
 
 import { useAuth } from '../context/AuthContext'
@@ -24,6 +26,7 @@ import {
 
 function MentorDashboard() {
     const { user, profile, logout } = useAuth()
+    const navigate = useNavigate()
 
     const [sessions, setSessions] = useState([])
     const [loading, setLoading] = useState(true)
@@ -481,7 +484,17 @@ function MentorDashboard() {
                                                 : session.session_code}
                                         </button>
 
-                                        <div className="flex gap-2">
+                                        <div className="flex flex-wrap gap-2">
+                                            {session.status === 'active' && (
+                                                <button
+                                                    onClick={() => navigate(`/workspace/${session.id}`)}
+                                                    className="flex items-center gap-2 rounded-lg bg-[#E5A36B] px-4 py-2 text-xs font-semibold text-[#173B46] transition hover:bg-[#D8955E]"
+                                                >
+                                                    <Code2 size={14} />
+                                                    Open Workspace
+                                                </button>
+                                            )}
+
                                             {session.status === 'scheduled' && session.student_id && (
                                                 <button
                                                     onClick={() => handleSessionAction(session.id, 'start')}
