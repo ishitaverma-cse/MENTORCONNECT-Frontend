@@ -7,6 +7,8 @@ import {
 
 import { useAuth } from './context/AuthContext'
 import ProtectedRoute from './components/ProtectedRoute'
+
+import LandingPage from './pages/LandingPage'
 import Login from './pages/Login'
 import Register from './pages/Register'
 import MentorDashboard from './pages/MentorDashboard'
@@ -18,10 +20,13 @@ function HomeRedirect() {
 
   if (loading) return <p>Loading...</p>
 
-  if (!user) return <Navigate to="/login" replace />
+  // Visitors see the public landing page
+  if (!user) return <LandingPage />
 
+  // Wait until the user's profile is loaded
   if (!profile) return <p>Loading profile...</p>
 
+  // Logged-in users go to their respective dashboards
   return (
     <Navigate
       to={profile.role === 'mentor' ? '/mentor' : '/student'}
@@ -44,12 +49,9 @@ function App() {
         <Route path="/register" element={<Register />} />
         <Route path="/unauthorized" element={<Unauthorized />} />
 
-        {/* Shared Workspace - Mentors and Students */}
+        {/* Shared Workspace */}
         <Route element={<ProtectedRoute allowedRoles={['mentor', 'student']} />}>
-          <Route
-            path="/workspace/:sessionId"
-            element={<Workspace />}
-          />
+          <Route path="/workspace/:sessionId" element={<Workspace />} />
         </Route>
 
         {/* Student routes */}
