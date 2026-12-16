@@ -9,8 +9,11 @@ import {
     MessageCircle,
     Code2,
     Video,
+    Mic,
     MicOff,
     VideoOff,
+    Phone,
+    PhoneOff,
     X,
     PanelRight,
     PanelLeftClose,
@@ -20,6 +23,8 @@ import {
 import { useAuth } from '../context/AuthContext'
 import CodeEditor from '../components/workspace/CodeEditor'
 import ChatPanel from '../components/workspace/ChatPanel'
+import { supabase } from '../lib/supabase'
+import { getMySessions } from '../services/sessionService'
 
 const LANGUAGES = [
     { label: 'JavaScript', value: 'javascript' },
@@ -45,10 +50,18 @@ const INITIAL_CODE = {
     json: '{\n  \n}\n',
 }
 
+const RTC_CONFIGURATION = {
+    iceServers: [
+        {
+            urls: 'stun:stun.l.google.com:19302',
+        },
+    ],
+}
+
 function Workspace() {
     const { sessionId } = useParams()
     const navigate = useNavigate()
-    const { socket, user } = useAuth()
+    const { socket, user, role, profile } = useAuth()
 
     const [language, setLanguage] = useState('javascript')
     const [code, setCode] = useState(INITIAL_CODE.javascript)
@@ -59,9 +72,632 @@ function Workspace() {
     const [videoOpen, setVideoOpen] = useState(false)
     const [explorerOpen, setExplorerOpen] = useState(true)
 
+    const [sessionDetails, setSessionDetails] = useState(null)
+    const [sessionDetailsLoading, setSessionDetailsLoading] = useState(true)
+    const [sessionDetailsError, setSessionDetailsError] = useState('')
+
     const codeTimerRef = useRef(null)
     const languageTimerRef = useRef(null)
     const applyingRemoteUpdateRef = useRef(false)
+
+    // WebRTC references
+    const peerConnectionRef = useRef(null)
+    const localStreamRef = useRef(null)
+    const pendingIceCandidatesRef = useRef([])
+    const localVideoRef = useRef(null)
+    const remoteVideoRef = useRef(null)
+
+    // Draggable video panel
+    const workspaceAreaRef = useRef(null)
+    const videoPanelRef = useRef(null)
+    const videoDragRef = useRef(null)
+
+    const [videoPanelPosition, setVideoPanelPosition] = useState({
+        x: 0,
+        y: 0,
+    })
+
+    // Video call state
+    const [localStream, setLocalStream] = useState(null)
+    const [remoteStream, setRemoteStream] = useState(null)
+    const [callStatus, setCallStatus] = useState('idle')
+    const callStatusRef = useRef(callStatus)
+    const [incomingCall, setIncomingCall] = useState(false)
+    const [callError, setCallError] = useState('')
+    const [isMicMuted, setIsMicMuted] = useState(false)
+    const [isCameraOff, setIsCameraOff] = useState(false)
+
+    useEffect(() => {
+        callStatusRef.current = callStatus
+    }, [callStatus])
+
+    // Fetch current session and the other participant's profile
+    useEffect(() => {
+        let isMounted = true
+
+        const fetchSessionDetails = async () => {
+            try {
+                setSessionDetailsLoading(true)
+                setSessionDetailsError('')
+
+                const result = await getMySessions()
+
+                const currentSession = result.sessions?.find(
+                    (session) => session.id === sessionId
+                )
+
+                if (!currentSession) {
+                    throw new Error('Session details could not be found.')
+                }
+
+                const otherParticipantId =
+                    role === 'mentor'
+                        ? currentSession.student_id
+                        : currentSession.mentor_id
+
+                let otherParticipantName = null
+
+                if (otherParticipantId) {
+                    const { data, error } = await supabase
+                        .from('profiles')
+                        .select('full_name')
+                        .eq('id', otherParticipantId)
+                        .single()
+
+                    if (error) throw error
+
+                    otherParticipantName = data?.full_name || null
+                }
+
+                if (isMounted) {
+                    setSessionDetails({
+                        ...currentSession,
+                        otherParticipantName,
+                    })
+                }
+            } catch (error) {
+                console.error('Session details fetch failed:', error)
+
+                if (isMounted) {
+                    setSessionDetailsError(
+                        error.message || 'Unable to load session details.'
+                    )
+                }
+            } finally {
+                if (isMounted) {
+                    setSessionDetailsLoading(false)
+                }
+            }
+        }
+
+        if (sessionId && role) {
+            fetchSessionDetails()
+        }
+
+        return () => {
+            isMounted = false
+        }
+    }, [sessionId, role])
+
+    // Request access to camera and microphone
+    const getLocalMedia = async () => {
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({
+                video: true,
+                audio: true,
+            })
+
+            localStreamRef.current = stream
+            setLocalStream(stream)
+            setCallError('')
+
+            return stream
+
+        } catch (error) {
+            console.error('Camera/microphone access error:', error)
+
+            setCallError(
+                error.name === 'NotAllowedError'
+                    ? 'Camera and microphone permissions were denied.'
+                    : 'Unable to access your camera or microphone.'
+            )
+
+            throw error
+        }
+    }
+
+    // Create the WebRTC peer connection
+    const createPeerConnection = (stream) => {
+        if (peerConnectionRef.current) {
+            return peerConnectionRef.current
+        }
+
+        const peerConnection = new RTCPeerConnection(
+            RTC_CONFIGURATION
+        )
+
+        peerConnectionRef.current = peerConnection
+
+        // Add local camera and microphone tracks
+        stream.getTracks().forEach((track) => {
+            peerConnection.addTrack(track, stream)
+        })
+
+        // Send ICE candidates to the other participant
+        peerConnection.onicecandidate = (event) => {
+            if (!event.candidate || !socket?.connected) return
+
+            socket.emit(
+                'call:ice-candidate',
+                { candidate: event.candidate.toJSON() },
+                (result) => {
+                    if (!result?.success) {
+                        setCallError(
+                            result?.message || 'Unable to exchange network candidates.'
+                        )
+                    }
+                }
+            )
+        }
+
+        // Receive the other participant's media
+        peerConnection.ontrack = (event) => {
+            const stream = event.streams[0]
+
+            if (stream) {
+                setRemoteStream(stream)
+            }
+        }
+
+        // Track connection status
+        peerConnection.onconnectionstatechange = () => {
+            const state = peerConnection.connectionState
+
+            if (state === 'connected') {
+                setCallStatus('connected')
+                setCallError('')
+            } else if (state === 'connecting') {
+                setCallStatus('connecting')
+            } else if (
+                state === 'disconnected' ||
+                state === 'failed' ||
+                state === 'closed'
+            ) {
+                setCallStatus(
+                    state === 'closed' ? 'idle' : state
+                )
+            }
+        }
+
+        return peerConnection
+    }
+
+    // Add an incoming ICE candidate or queue it until remote description is ready
+    const addRemoteIceCandidate = async (candidate) => {
+        const peerConnection = peerConnectionRef.current
+
+        if (!peerConnection || !peerConnection.remoteDescription) {
+            pendingIceCandidatesRef.current.push(candidate)
+            return
+        }
+
+        try {
+            await peerConnection.addIceCandidate(
+                new RTCIceCandidate(candidate)
+            )
+        } catch (error) {
+            console.error('Unable to add ICE candidate:', error)
+        }
+    }
+
+    // Process candidates received before the remote description
+    const processPendingIceCandidates = async () => {
+        const peerConnection = peerConnectionRef.current
+
+        if (!peerConnection?.remoteDescription) return
+
+        const candidates = [...pendingIceCandidatesRef.current]
+        pendingIceCandidatesRef.current = []
+
+        for (const candidate of candidates) {
+            try {
+                await peerConnection.addIceCandidate(
+                    new RTCIceCandidate(candidate)
+                )
+            } catch (error) {
+                console.error('Unable to process ICE candidate:', error)
+            }
+        }
+    }
+
+    // Close the current video call and release local media resources
+    const cleanupCall = () => {
+        if (peerConnectionRef.current) {
+            peerConnectionRef.current.ontrack = null
+            peerConnectionRef.current.onicecandidate = null
+            peerConnectionRef.current.onconnectionstatechange = null
+            peerConnectionRef.current.close()
+            peerConnectionRef.current = null
+        }
+
+        if (localStreamRef.current) {
+            localStreamRef.current.getTracks().forEach((track) => {
+                track.stop()
+            })
+
+            localStreamRef.current = null
+        }
+
+        pendingIceCandidatesRef.current = []
+        setLocalStream(null)
+        setRemoteStream(null)
+        setIncomingCall(false)
+        setCallStatus('idle')
+        setCallError('')
+        setIsMicMuted(false)
+        setIsCameraOff(false)
+    }
+
+    // Initiate a video call
+    const handleStartCall = () => {
+        if (!socket?.connected) {
+            setCallError('Workspace connection is unavailable.')
+            return
+        }
+
+        if (callStatus !== 'idle') return
+
+        setCallError('')
+
+        socket.emit('call:request', (result) => {
+            if (!result?.success) {
+                setCallError(
+                    result?.message || 'Unable to send call request.'
+                )
+                return
+            }
+
+            setCallStatus('ringing')
+        })
+    }
+
+    const handleCancelCall = () => {
+        if (!socket?.connected || callStatus !== 'ringing') return
+
+        socket.emit('call:decline', (result) => {
+            if (!result?.success) {
+                setCallError(
+                    result?.message || 'Unable to cancel the call.'
+                )
+                return
+            }
+
+            cleanupCall()
+            setCallError('Call cancelled.')
+        })
+    }
+
+
+    const handleVideoDragStart = (event) => {
+        if (event.target.closest('button')) return
+
+        event.preventDefault()
+
+        const panel = videoPanelRef.current
+        const workspace = workspaceAreaRef.current
+
+        if (!panel || !workspace) return
+
+        const panelRect = panel.getBoundingClientRect()
+        const workspaceRect = workspace.getBoundingClientRect()
+
+        videoDragRef.current = {
+            startX: event.clientX,
+            startY: event.clientY,
+            startPosition: videoPanelPosition,
+            startLeft: panelRect.left - workspaceRect.left,
+            startTop: panelRect.top - workspaceRect.top,
+        }
+
+        event.currentTarget.setPointerCapture(event.pointerId)
+    }
+
+    const handleVideoDrag = (event) => {
+        if (!videoDragRef.current) return
+
+        const workspace = workspaceAreaRef.current
+        const panel = videoPanelRef.current
+
+        if (!workspace || !panel) return
+
+        const drag = videoDragRef.current
+        const workspaceRect = workspace.getBoundingClientRect()
+        const panelRect = panel.getBoundingClientRect()
+
+        const deltaX = event.clientX - drag.startX
+        const deltaY = event.clientY - drag.startY
+
+        const minX = -(workspaceRect.width - panelRect.width)
+        const minY = -(workspaceRect.height - panelRect.height)
+
+        setVideoPanelPosition({
+            x: Math.max(minX, Math.min(0, drag.startPosition.x + deltaX)),
+            y: Math.max(minY, Math.min(0, drag.startPosition.y + deltaY)),
+        })
+    }
+
+    const handleVideoDragEnd = (event) => {
+        videoDragRef.current = null
+
+        if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+            event.currentTarget.releasePointerCapture(event.pointerId)
+        }
+    }
+
+    const handleCallEnded = ({ recipientId }) => {
+        if (recipientId !== user.id) return
+
+        cleanupCall()
+        setCallError('The mentor ended the video call.')
+    }
+
+    const handleCallLeft = ({ recipientId }) => {
+        if (recipientId !== user.id) return
+
+        cleanupCall()
+        setCallError('The other participant left the video call.')
+    }
+
+    // Accept an incoming video call
+    const handleAcceptCall = () => {
+        if (!socket?.connected || !incomingCall) return
+
+        socket.emit('call:accept', (result) => {
+            if (!result?.success) {
+                setCallError(
+                    result?.message || 'Unable to accept the call.'
+                )
+                return
+            }
+
+            setIncomingCall(false)
+            setCallStatus('connecting')
+        })
+    }
+
+    // Decline an incoming video call
+    const handleDeclineCall = () => {
+        if (!socket?.connected) return
+
+        socket.emit('call:decline', (result) => {
+            if (!result?.success) {
+                setCallError(
+                    result?.message || 'Unable to decline the call.'
+                )
+                return
+            }
+
+            cleanupCall()
+        })
+    }
+
+
+    // Leave the call (Student)
+    const handleLeaveCall = () => {
+        if (!socket?.connected || role !== 'student') return
+
+        socket.emit('call:leave', (result) => {
+            if (!result?.success) {
+                setCallError(
+                    result?.message || 'Unable to leave the video call.'
+                )
+                return
+            }
+
+            cleanupCall()
+            setCallError('You left the video call.')
+        })
+    }
+
+    // End the call for both participants (Mentor)
+    const handleEndCall = () => {
+        if (!socket?.connected || role !== 'mentor') return
+
+        socket.emit('call:end', (result) => {
+            if (!result?.success) {
+                setCallError(
+                    result?.message || 'Unable to end the video call.'
+                )
+                return
+            }
+
+            cleanupCall()
+            setCallError('You ended the video call.')
+        })
+    }
+
+    // Toggle microphone
+    const handleToggleMic = () => {
+        const audioTracks = localStreamRef.current?.getAudioTracks() || []
+
+        if (!audioTracks.length) return
+
+        const nextMuted = !isMicMuted
+
+        audioTracks.forEach((track) => {
+            track.enabled = !nextMuted
+        })
+
+        setIsMicMuted(nextMuted)
+    }
+
+    // Toggle camera
+    const handleToggleCamera = () => {
+        const videoTracks = localStreamRef.current?.getVideoTracks() || []
+
+        if (!videoTracks.length) return
+
+        const nextCameraOff = !isCameraOff
+
+        videoTracks.forEach((track) => {
+            track.enabled = !nextCameraOff
+        })
+
+        setIsCameraOff(nextCameraOff)
+    }
+
+    // Listen for video call signaling events
+    useEffect(() => {
+        if (!socket || !user?.id) return
+
+        // Receive an incoming call invitation
+        const handleIncomingCall = ({ senderId, recipientId }) => {
+            if (recipientId !== user.id || senderId === user.id) return
+            if (callStatusRef.current !== 'idle') return
+
+            setIncomingCall(true)
+            setCallStatus('incoming')
+            setCallError('')
+            setVideoOpen(true)
+            setChatOpen(false)
+        }
+
+        // The other participant accepted our invitation
+        const handleCallAccepted = async ({ recipientId }) => {
+            if (recipientId !== user.id) return
+
+            try {
+                setCallStatus('connecting')
+
+                const stream = await getLocalMedia()
+                const peerConnection = createPeerConnection(stream)
+
+                const offer = await peerConnection.createOffer()
+                await peerConnection.setLocalDescription(offer)
+
+                socket.emit('call:offer', { offer }, (result) => {
+                    if (!result?.success) {
+                        setCallError(
+                            result?.message || 'Unable to start video connection.'
+                        )
+                    }
+                })
+            } catch (error) {
+                console.error('Call initiation error:', error)
+                cleanupCall()
+                setCallError('Unable to start the video call. Check camera and microphone permissions.')
+            }
+        }
+
+        // Receive a WebRTC offer from the caller
+        const handleCallOffer = async ({ offer, recipientId }) => {
+            if (recipientId !== user.id) return
+
+            try {
+                const stream = await getLocalMedia()
+                const peerConnection = createPeerConnection(stream)
+
+                await peerConnection.setRemoteDescription(
+                    new RTCSessionDescription(offer)
+                )
+
+                await processPendingIceCandidates()
+
+                const answer = await peerConnection.createAnswer()
+                await peerConnection.setLocalDescription(answer)
+
+                socket.emit('call:answer', { answer }, (result) => {
+                    if (!result?.success) {
+                        setCallError(
+                            result?.message || 'Unable to send video call answer.'
+                        )
+                    }
+                })
+
+                setCallStatus('connecting')
+            } catch (error) {
+                console.error('Call offer handling error:', error)
+                cleanupCall()
+                setCallError('Unable to connect the incoming video call.')
+            }
+        }
+
+        // Receive the WebRTC answer
+        const handleCallAnswer = async ({ answer, recipientId }) => {
+            if (recipientId !== user.id) return
+
+            try {
+                const peerConnection = peerConnectionRef.current
+
+                if (!peerConnection) return
+
+                await peerConnection.setRemoteDescription(
+                    new RTCSessionDescription(answer)
+                )
+
+                await processPendingIceCandidates()
+            } catch (error) {
+                console.error('Call answer handling error:', error)
+                setCallError('Unable to complete the video connection.')
+            }
+        }
+
+        // Receive an ICE candidate from the other participant
+        const handleRemoteIceCandidate = ({ candidate, recipientId }) => {
+            if (recipientId !== user.id) return
+
+            addRemoteIceCandidate(candidate)
+        }
+
+        // The other participant declined our call
+        const handleCallDeclined = ({ recipientId }) => {
+            if (recipientId !== user.id) return
+
+            cleanupCall()
+            setCallError('The other participant declined the video call.')
+        }
+
+        socket.on('call:request', handleIncomingCall)
+        socket.on('call:accept', handleCallAccepted)
+        socket.on('call:offer', handleCallOffer)
+        socket.on('call:answer', handleCallAnswer)
+        socket.on('call:ice-candidate', handleRemoteIceCandidate)
+        socket.on('call:decline', handleCallDeclined)
+        socket.on('call:end', handleCallEnded)
+        socket.on('call:leave', handleCallLeft)
+
+        return () => {
+            socket.off('call:request', handleIncomingCall)
+            socket.off('call:accept', handleCallAccepted)
+            socket.off('call:offer', handleCallOffer)
+            socket.off('call:answer', handleCallAnswer)
+            socket.off('call:ice-candidate', handleRemoteIceCandidate)
+            socket.off('call:decline', handleCallDeclined)
+            socket.off('call:end', handleCallEnded)
+            socket.off('call:leave', handleCallLeft)
+        }
+    }, [socket, user?.id])
+
+    // Attach local and remote streams to their video elements
+    useEffect(() => {
+        if (localVideoRef.current) {
+            localVideoRef.current.srcObject = localStream || null
+
+            if (localStream) {
+                localVideoRef.current.play().catch(() => { })
+            }
+        }
+    }, [localStream, videoOpen])
+
+    useEffect(() => {
+        if (remoteVideoRef.current) {
+            remoteVideoRef.current.srcObject = remoteStream || null
+
+            if (remoteStream) {
+                remoteVideoRef.current.play().catch(() => { })
+            }
+        }
+    }, [remoteStream, videoOpen])
 
     useEffect(() => {
         setMessages([])
@@ -331,8 +967,67 @@ function Workspace() {
                 </div>
             </header>
 
+            {/* Session Context Strip */}
+            <div className="flex min-h-[76px] flex-wrap items-center justify-between gap-4 border-b border-[#E5E3DC] bg-[#F3F2EC] px-6 py-3">
+
+                <div className="min-w-0">
+                    {sessionDetailsLoading ? (
+                        <p className="text-sm text-gray-500">
+                            Loading session details...
+                        </p>
+                    ) : sessionDetailsError ? (
+                        <p className="text-sm text-red-600">
+                            {sessionDetailsError}
+                        </p>
+                    ) : sessionDetails ? (
+                        <>
+                            <h2 className="truncate text-base font-semibold text-[#173B46]">
+                                {sessionDetails.title || 'Mentorship Session'}
+                            </h2>
+
+                            <p className="mt-1 truncate text-xs text-gray-500">
+                                {sessionDetails.description || 'One-on-one mentorship workspace'}
+                            </p>
+                        </>
+                    ) : (
+                        <p className="text-sm text-gray-500">
+                            Session information unavailable
+                        </p>
+                    )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3 text-sm">
+
+                    <span className="rounded-full bg-[#DCE8E4] px-3 py-1.5 font-medium capitalize text-[#173B46]">
+                        {role || 'Loading role'}
+                    </span>
+
+                    {!sessionDetailsLoading && sessionDetails && (
+                        <div className="flex items-center gap-2 text-gray-600">
+                            <Users size={16} />
+
+                            <span>
+                                With: <span className="font-medium text-[#173B46]">
+                                    {sessionDetails.otherParticipantName || 'Participant'}
+                                </span>
+                            </span>
+                        </div>
+                    )}
+
+                    {sessionDetails && (
+                        <span className="rounded-full bg-white px-3 py-1.5 text-xs font-medium capitalize text-gray-600">
+                            {sessionDetails.status || 'Active'}
+                        </span>
+                    )}
+
+                </div>
+            </div>
+
             {/* Workspace Body */}
-            <div className="relative flex min-h-0 flex-1 overflow-hidden">
+            <div
+                ref={workspaceAreaRef}
+                className="relative flex min-h-0 flex-1 overflow-hidden"
+            >
 
                 {/* Activity Bar */}
                 <aside className="z-10 flex w-[64px] shrink-0 flex-col items-center border-r border-[#E1E6DF] bg-white py-4">
@@ -397,7 +1092,7 @@ function Workspace() {
 
                             <Folder size={16} className="text-[#347C80]" />
                         </div>
-                        
+
                         {/* Project Files */}
                         <div className="px-3 pt-3">
                             <div className="mb-2 flex items-center gap-2 rounded-lg border border-[#E2E6E1] bg-white px-2 py-2.5 text-xs font-semibold text-[#273C40]">
@@ -471,57 +1166,225 @@ function Workspace() {
                     </div>
                 )}
 
-                {/* Floating Video Placeholder */}
+                {/* Floating Video Call Panel */}
                 {videoOpen && (
-                    <div className="absolute bottom-4 right-4 z-30 w-[min(370px,calc(100%-24px))] overflow-hidden rounded-xl border border-white/15 bg-white shadow-2xl">
-                        <div className="flex items-center justify-between border-b border-white/10 px-3 py-3">
+                    <div
+                        ref={videoPanelRef}
+                        style={{
+                            transform: `translate(${videoPanelPosition.x}px, ${videoPanelPosition.y}px)`,
+                        }}
+                        className="absolute bottom-4 right-4 z-30 w-[min(370px,calc(100%-24px))] overflow-hidden rounded-xl border border-[#DCE8E4] bg-white shadow-2xl"
+                    >
+                        {/* Panel Header */}
+                        <div
+                            onPointerDown={handleVideoDragStart}
+                            onPointerMove={handleVideoDrag}
+                            onPointerUp={handleVideoDragEnd}
+                            onPointerCancel={handleVideoDragEnd}
+                            className="flex cursor-grab touch-none items-center justify-between border-b border-[#E1E6DF] bg-[#F8FAF8] px-3 py-3 active:cursor-grabbing"
+                        >
                             <div>
                                 <p className="text-sm font-semibold text-[#173B46]">
                                     Video chat
                                 </p>
-                                <p className="text-[10px] text-[#74817F]">
-                                    Video calling coming soon
+                                <p className="text-[10px] capitalize text-[#74817F]">
+                                    {callStatus === 'idle'
+                                        ? 'Ready to connect'
+                                        : callStatus === 'incoming'
+                                            ? 'Incoming call'
+                                            : callStatus === 'ringing'
+                                                ? 'Calling...'
+                                                : callStatus}
                                 </p>
                             </div>
 
                             <button
                                 onClick={() => setVideoOpen(false)}
-                                className="rounded-md p-1.5 text-[#74817F] hover:bg-white/10 hover:text-[#173B46]"
-                                aria-label="Close video panel"
+                                className="rounded-md p-1.5 text-[#74817F] hover:bg-[#E8F0EC] hover:text-[#173B46]"
+                                aria-label="Minimize video panel"
+                                title="Minimize panel"
                             >
                                 <X size={17} />
                             </button>
                         </div>
 
+                        {/* Video Tiles */}
                         <div className="grid grid-cols-2 gap-2 p-3">
-                            {['Mentor', 'Student'].map((participant) => (
-                                <div
-                                    key={participant}
-                                    className="flex h-28 flex-col items-center justify-center gap-2 rounded-lg border border-[#E1E6DF] bg-[#E8F0EC]"                                >
-                                    <div className="flex h-11 w-11 items-center justify-center rounded-full bg-[#DCE8E4]">
-                                        <Users size={21} className="text-[#347C80]" />                                    </div>
-                                    <span className="text-xs text-[#173B46]">
-                                        {participant}
+                            {/* Local Video */}
+                            <div className="relative flex aspect-video items-center justify-center overflow-hidden rounded-lg bg-[#173B46]">
+                                {localStream ? (
+                                    <video
+                                        ref={localVideoRef}
+                                        autoPlay
+                                        playsInline
+                                        muted
+                                        className="h-full w-full object-cover"
+                                    />
+                                ) : (
+                                    <div className="flex flex-col items-center gap-2 text-white/70">
+                                        <Users size={25} />
+                                        <span className="text-[10px]">
+                                            You
+                                        </span>
+                                    </div>
+                                )}
+
+                                <span className="absolute bottom-2 left-2 rounded bg-black/50 px-2 py-1 text-[10px] text-white">
+                                    You
+                                </span>
+
+                                {isMicMuted && (
+                                    <span className="absolute right-2 top-2 rounded-full bg-black/50 p-1.5 text-white">
+                                        <MicOff size={12} />
                                     </span>
-                                </div>
-                            ))}
+                                )}
+                            </div>
+
+                            {/* Remote Video */}
+                            <div className="relative flex aspect-video items-center justify-center overflow-hidden rounded-lg bg-[#E8F0EC]">
+                                {remoteStream ? (
+                                    <video
+                                        ref={remoteVideoRef}
+                                        autoPlay
+                                        playsInline
+                                        className="h-full w-full object-cover"
+                                    />
+                                ) : (
+                                    <div className="flex flex-col items-center gap-2 text-[#74817F]">
+                                        <Users size={25} />
+                                        <span className="text-[10px]">
+                                            {role === 'mentor' ? 'Student' : 'Mentor'}
+                                        </span>
+                                    </div>
+                                )}
+
+                                <span className="absolute bottom-2 left-2 rounded bg-black/50 px-2 py-1 text-[10px] text-white">
+                                    {role === 'mentor' ? 'Student' : 'Mentor'}
+                                </span>
+                            </div>
                         </div>
 
-                        <div className="flex justify-center gap-3 border-t border-white/10 p-3">
-                            <button disabled title="Microphone coming soon" className="rounded-full bg-white/10 p-3 text-[#74817F] disabled:opacity-60">
-                                <MicOff size={17} />
-                            </button>
-                            <button disabled title="Camera coming soon" className="rounded-full bg-white/10 p-3 text-[#74817F] disabled:opacity-60">
-                                <VideoOff size={17} />
-                            </button>
-                            <button
-                                onClick={() => setVideoOpen(false)}
-                                title="Close placeholder"
-                                className="rounded-full bg-red-500/20 p-3 text-red-300 hover:bg-red-500/30"
-                            >
-                                <X size={17} />
-                            </button>
-                        </div>
+                        {/* Incoming Call */}
+                        {incomingCall && (
+                            <div className="mx-3 mb-3 rounded-lg bg-[#E8F0EC] p-3 text-center">
+                                <p className="mb-3 text-xs font-semibold text-[#173B46]">
+                                    Incoming video call
+                                </p>
+
+                                <div className="flex justify-center gap-2">
+                                    <button
+                                        onClick={handleAcceptCall}
+                                        className="flex items-center gap-2 rounded-lg bg-[#347C80] px-4 py-2 text-xs font-semibold text-white hover:bg-[#28666A]"
+                                    >
+                                        <Phone size={14} />
+                                        Accept
+                                    </button>
+
+                                    <button
+                                        onClick={handleDeclineCall}
+                                        className="flex items-center gap-2 rounded-lg bg-red-100 px-4 py-2 text-xs font-semibold text-red-600 hover:bg-red-200"
+                                    >
+                                        <PhoneOff size={14} />
+                                        Decline
+                                    </button>
+                                </div>
+                            </div>
+                        )}
+
+                        {/* Start / Cancel Call */}
+                        {callStatus === 'idle' && !incomingCall && (
+                            <div className="px-3 pb-3">
+                                <button
+                                    onClick={handleStartCall}
+                                    disabled={connectionStatus !== 'Connected'}
+                                    className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#347C80] py-2.5 text-xs font-semibold text-white transition hover:bg-[#28666A] disabled:cursor-not-allowed disabled:opacity-50"
+                                >
+                                    <Phone size={15} />
+                                    Start video call
+                                </button>
+                            </div>
+                        )}
+
+                        {callStatus === 'ringing' && (
+                            <div className="px-3 pb-3 text-center">
+                                <p className="mb-2 text-xs text-[#74817F]">
+                                    Waiting for the other participant...
+                                </p>
+
+                                <button
+                                    onClick={handleCancelCall}
+                                    className="rounded-lg bg-red-100 px-4 py-2 text-xs font-semibold text-red-600 hover:bg-red-200"
+                                >
+                                    Cancel call
+                                </button>
+                            </div>
+                        )}
+
+                        {/* Active Call Controls */}
+                        {(callStatus === 'connecting' || callStatus === 'connected') && (
+                            <div className="border-t border-[#E1E6DF] p-3">
+                                <p className="mb-3 text-center text-[10px] text-[#74817F]">
+                                    {callStatus === 'connected'
+                                        ? 'Video call connected'
+                                        : 'Establishing connection...'}
+                                </p>
+
+                                <div className="flex items-center justify-center gap-3">
+                                    <button
+                                        onClick={handleToggleMic}
+                                        disabled={!localStream}
+                                        title={isMicMuted ? 'Unmute microphone' : 'Mute microphone'}
+                                        className={`rounded-full p-3 transition ${isMicMuted
+                                            ? 'bg-red-100 text-red-600'
+                                            : 'bg-[#E8F0EC] text-[#347C80]'
+                                            } disabled:opacity-50`}
+                                    >
+                                        {isMicMuted
+                                            ? <MicOff size={17} />
+                                            : <Mic size={17} />}
+                                    </button>
+
+                                    <button
+                                        onClick={handleToggleCamera}
+                                        disabled={!localStream}
+                                        title={isCameraOff ? 'Turn camera on' : 'Turn camera off'}
+                                        className={`rounded-full p-3 transition ${isCameraOff
+                                            ? 'bg-red-100 text-red-600'
+                                            : 'bg-[#E8F0EC] text-[#347C80]'
+                                            } disabled:opacity-50`}
+                                    >
+                                        {isCameraOff
+                                            ? <VideoOff size={17} />
+                                            : <Video size={17} />}
+                                    </button>
+
+                                    {role === 'mentor' ? (
+                                        <button
+                                            onClick={handleEndCall}
+                                            title="End call for both"
+                                            className="rounded-full bg-red-500 p-3 text-white transition hover:bg-red-600"
+                                        >
+                                            <PhoneOff size={17} />
+                                        </button>
+                                    ) : (
+                                        <button
+                                            onClick={handleLeaveCall}
+                                            title="Leave call"
+                                            className="rounded-full bg-red-500 p-3 text-white transition hover:bg-red-600"
+                                        >
+                                            <PhoneOff size={17} />
+                                        </button>
+                                    )}
+                                </div>
+                            </div>
+                        )}
+
+                        {/* Call Errors */}
+                        {callError && (
+                            <div className="mx-3 mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[10px] text-red-600">
+                                {callError}
+                            </div>
+                        )}
                     </div>
                 )}
             </div>
