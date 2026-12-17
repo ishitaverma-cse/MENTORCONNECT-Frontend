@@ -84,6 +84,8 @@ function Workspace() {
     const peerConnectionRef = useRef(null)
     const localStreamRef = useRef(null)
     const pendingIceCandidatesRef = useRef([])
+    const callTimeoutRef = useRef(null)
+    const connectionRecoveryTimeoutRef = useRef(null)
     const localVideoRef = useRef(null)
     const remoteVideoRef = useRef(null)
 
@@ -193,15 +195,45 @@ function Workspace() {
 
             return stream
 
-        } catch (error) {
+        }
+        catch (error) {
             console.error('Camera/microphone access error:', error)
 
-            setCallError(
-                error.name === 'NotAllowedError'
-                    ? 'Camera and microphone permissions were denied.'
-                    : 'Unable to access your camera or microphone.'
-            )
+            let message = 'Unable to access your camera or microphone.'
 
+            switch (error.name) {
+                case 'NotAllowedError':
+                case 'PermissionDeniedError':
+                    message = 'Camera or microphone permission was denied. Please allow access in your browser settings and try again.'
+                    break
+
+                case 'NotFoundError':
+                case 'DevicesNotFoundError':
+                    message = 'No camera or microphone was found on your device.'
+                    break
+
+                case 'NotReadableError':
+                case 'TrackStartError':
+                    message = 'Your camera or microphone may already be in use by another application.'
+                    break
+
+                case 'OverconstrainedError':
+                    message = 'Your camera or microphone does not support the requested settings.'
+                    break
+
+                case 'SecurityError':
+                    message = 'Camera and microphone access requires a secure connection.'
+                    break
+
+                case 'AbortError':
+                    message = 'Camera or microphone access was interrupted. Please try again.'
+                    break
+
+                default:
+                    message = 'Something went wrong while accessing your camera or microphone. Please try again.'
+            }
+
+            setCallError(message)
             throw error
         }
     }
@@ -249,23 +281,46 @@ function Workspace() {
             }
         }
 
-        // Track connection status
+        // Track connection status and handle network interruptions
         peerConnection.onconnectionstatechange = () => {
             const state = peerConnection.connectionState
 
             if (state === 'connected') {
+                if (connectionRecoveryTimeoutRef.current) {
+                    clearTimeout(connectionRecoveryTimeoutRef.current)
+                    connectionRecoveryTimeoutRef.current = null
+                }
+
                 setCallStatus('connected')
                 setCallError('')
             } else if (state === 'connecting') {
                 setCallStatus('connecting')
-            } else if (
-                state === 'disconnected' ||
-                state === 'failed' ||
-                state === 'closed'
-            ) {
-                setCallStatus(
-                    state === 'closed' ? 'idle' : state
+            } else if (state === 'disconnected') {
+                setCallStatus('disconnected')
+
+                // Allow temporary network interruptions to recover
+                if (!connectionRecoveryTimeoutRef.current) {
+                    connectionRecoveryTimeoutRef.current = setTimeout(() => {
+                        if (
+                            peerConnectionRef.current === peerConnection &&
+                            peerConnection.connectionState === 'disconnected'
+                        ) {
+                            cleanupCall()
+                            setCallError(
+                                'The video connection was lost. Please start another call.'
+                            )
+                        }
+
+                        connectionRecoveryTimeoutRef.current = null
+                    }, 10000)
+                }
+            } else if (state === 'failed') {
+                cleanupCall()
+                setCallError(
+                    'Unable to establish the video connection. Please try again.'
                 )
+            } else if (state === 'closed') {
+                setCallStatus('idle')
             }
         }
 
@@ -311,7 +366,17 @@ function Workspace() {
     }
 
     // Close the current video call and release local media resources
-    const cleanupCall = () => {
+    const cleanupCall = (preserveError = false) => {
+        if (callTimeoutRef.current) {
+            clearTimeout(callTimeoutRef.current)
+            callTimeoutRef.current = null
+        }
+
+        if (connectionRecoveryTimeoutRef.current) {
+            clearTimeout(connectionRecoveryTimeoutRef.current)
+            connectionRecoveryTimeoutRef.current = null
+        }
+
         if (peerConnectionRef.current) {
             peerConnectionRef.current.ontrack = null
             peerConnectionRef.current.onicecandidate = null
@@ -333,13 +398,51 @@ function Workspace() {
         setRemoteStream(null)
         setIncomingCall(false)
         setCallStatus('idle')
-        setCallError('')
+        if (!preserveError) {
+            setCallError('')
+        }
         setIsMicMuted(false)
         setIsCameraOff(false)
     }
 
+    // Clean up video call resources when leaving the workspace
+    useEffect(() => {
+        return () => {
+            const status = callStatusRef.current
+
+            // Notify the other participant before leaving
+            if (socket?.connected && status !== 'idle') {
+                if (status === 'incoming' || status === 'ringing') {
+                    socket.emit('call:decline')
+                } else if (role === 'mentor') {
+                    socket.emit('call:end')
+                } else if (role === 'student') {
+                    socket.emit('call:leave')
+                }
+            }
+
+            // Close the WebRTC connection
+            if (peerConnectionRef.current) {
+                peerConnectionRef.current.close()
+                peerConnectionRef.current = null
+            }
+
+            // Stop camera and microphone
+            if (localStreamRef.current) {
+                localStreamRef.current.getTracks().forEach((track) => {
+                    track.stop()
+                })
+
+                localStreamRef.current = null
+            }
+
+            // Clear pending ICE candidates
+            pendingIceCandidatesRef.current = []
+        }
+    }, [socket, role])
+
     // Initiate a video call
-    const handleStartCall = () => {
+    const handleStartCall = async () => {
         if (!socket?.connected) {
             setCallError('Workspace connection is unavailable.')
             return
@@ -349,17 +452,39 @@ function Workspace() {
 
         setCallError('')
 
-        socket.emit('call:request', (result) => {
-            if (!result?.success) {
-                setCallError(
-                    result?.message || 'Unable to send call request.'
-                )
-                return
-            }
+        try {
+            await getLocalMedia()
 
-            setCallStatus('ringing')
-        })
+            socket.emit('call:request', (result) => {
+                if (!result?.success) {
+                    cleanupCall()
+                    setCallError(
+                        result?.message || 'Unable to send call request.'
+                    )
+                    return
+                }
+
+                setCallStatus('ringing')
+
+                // Automatically cancel if the other participant does not respond
+                callTimeoutRef.current = setTimeout(() => {
+                    if (callStatusRef.current !== 'ringing') return
+
+                    if (socket?.connected) {
+                        socket.emit('call:decline', () => { })
+                    }
+
+                    cleanupCall()
+                    setCallError(
+                        'No response from the other participant. The call was cancelled.'
+                    )
+                }, 30000)
+            })
+        } catch (error) {
+            cleanupCall(true)
+        }
     }
+
 
     const handleCancelCall = () => {
         if (!socket?.connected || callStatus !== 'ringing') return
@@ -449,20 +574,36 @@ function Workspace() {
     }
 
     // Accept an incoming video call
-    const handleAcceptCall = () => {
+    const handleAcceptCall = async () => {
         if (!socket?.connected || !incomingCall) return
 
-        socket.emit('call:accept', (result) => {
-            if (!result?.success) {
-                setCallError(
-                    result?.message || 'Unable to accept the call.'
-                )
-                return
+        setCallError('')
+
+        try {
+            await getLocalMedia()
+
+            socket.emit('call:accept', (result) => {
+                if (!result?.success) {
+                    cleanupCall()
+                    setCallError(
+                        result?.message || 'Unable to accept the call.'
+                    )
+                    return
+                }
+
+                setIncomingCall(false)
+                setCallStatus('connecting')
+            })
+        } catch (error) {
+            cleanupCall(true)
+
+            if (socket?.connected) {
+                socket.emit('call:decline', () => { })
             }
 
             setIncomingCall(false)
-            setCallStatus('connecting')
-        })
+            setCallStatus('idle')
+        }
     }
 
     // Decline an incoming video call
@@ -565,6 +706,11 @@ function Workspace() {
         // The other participant accepted our invitation
         const handleCallAccepted = async ({ recipientId }) => {
             if (recipientId !== user.id) return
+
+            if (callTimeoutRef.current) {
+                clearTimeout(callTimeoutRef.current)
+                callTimeoutRef.current = null
+            }
 
             try {
                 setCallStatus('connecting')
@@ -720,7 +866,18 @@ function Workspace() {
             })
         }
 
-        const handleDisconnect = () => setConnectionStatus('Disconnected')
+        const handleDisconnect = () => {
+            setConnectionStatus('Disconnected')
+
+            // End the video call if the workspace connection drops
+            if (callStatusRef.current !== 'idle') {
+                cleanupCall()
+
+                setCallError(
+                    'Your workspace connection was interrupted. The video call has ended.'
+                )
+            }
+        }
         const handleConnectError = () => setConnectionStatus('Disconnected')
 
         const handleWorkspaceState = ({
@@ -822,7 +979,17 @@ function Workspace() {
             if (codeTimerRef.current) clearTimeout(codeTimerRef.current)
             if (languageTimerRef.current) clearTimeout(languageTimerRef.current)
 
-            socket.emit('workspace:leave')
+            console.log('Workspace effect cleanup triggered:', {
+                sessionId,
+                socketConnected: socket.connected,
+            })
+
+            // Leave the workspace only if the socket is currently connected.
+            // A disconnected socket has already left its server-side room.
+            if (socket.connected) {
+                socket.emit('workspace:leave')
+            }
+
         }
     }, [socket, sessionId])
 
