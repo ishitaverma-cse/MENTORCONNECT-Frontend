@@ -188,8 +188,10 @@ function MentorDashboard() {
                     </div>
 
                     <button
-                        onClick={logout}
-                        className="flex items-center gap-2 rounded-lg border border-white/20 px-4 py-2 text-sm transition hover:bg-white/10"
+                        onClick={async () => {
+                            await logout()
+                            navigate('/')
+                        }} className="flex items-center gap-2 rounded-lg border border-white/20 px-4 py-2 text-sm transition hover:bg-white/10"
                     >
                         <LogOut size={16} />
                         <span className="hidden sm:inline">Logout</span>

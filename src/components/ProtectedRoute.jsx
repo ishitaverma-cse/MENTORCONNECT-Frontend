@@ -15,13 +15,7 @@ const ProtectedRoute = ({ allowedRoles }) => {
 
   // Redirect unauthenticated users to login.
   if (!user) {
-    return (
-      <Navigate
-        to="/login"
-        state={{ from: location }}
-        replace
-      />
-    )
+    return <Navigate to="/" replace />
   }
 
   // Wait for the user's profile to become available.

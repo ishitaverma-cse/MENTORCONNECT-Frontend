@@ -20,13 +20,10 @@ function HomeRedirect() {
 
   if (loading) return <p>Loading...</p>
 
-  // Visitors see the public landing page
   if (!user) return <LandingPage />
 
-  // Wait until the user's profile is loaded
   if (!profile) return <p>Loading profile...</p>
 
-  // Logged-in users go to their respective dashboards
   return (
     <Navigate
       to={profile.role === 'mentor' ? '/mentor' : '/student'}
